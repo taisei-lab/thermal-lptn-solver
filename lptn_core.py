@@ -57,6 +57,47 @@ def step_count(total_time, dt):
     return steps
 
 
+def conductance_matrix(n, links):
+    """熱コンダクタンス行列 [W/K]。links は (ノード番号a, ノード番号b, 熱抵抗 [K/W]) のリスト。"""
+    G = np.zeros((n, n))
+    for a, b, resistance in links:
+        if not resistance > 0:
+            raise ValueError("熱抵抗は正の値を入力してください")
+        g = 1.0 / resistance
+        G[a, a] += g; G[b, b] += g
+        G[a, b] -= g; G[b, a] -= g
+    return G
+
+
+def floating_nodes(fixed, links):
+    """固定温度ノードにつながっていない (定常温度が定まらない) ノード番号のリスト。"""
+    neighbors = [[] for _ in fixed]
+    for a, b, _ in links:
+        neighbors[a].append(b); neighbors[b].append(a)
+    reached = {i for i, t in enumerate(fixed) if t is not None}
+    stack = list(reached)
+    while stack:
+        for j in neighbors[stack.pop()]:
+            if j not in reached:
+                reached.add(j); stack.append(j)
+    return [i for i in range(len(fixed)) if i not in reached]
+
+
+def solve_steady(power, fixed, links):
+    """定常解析。引数は solve_transient と同じ。戻り値は各ノードの温度の配列。"""
+    n = len(fixed)
+    if floating_nodes(fixed, links):
+        raise ValueError("固定温度ノードにつながっていないノードがあるため、定常温度が定まりません")
+    free = [i for i in range(n) if fixed[i] is None]
+    held = [i for i in range(n) if fixed[i] is not None]
+    G = conductance_matrix(n, links)
+    T = np.array([0.0 if t is None else t for t in fixed], dtype=float)
+    if free:
+        source = np.asarray(power, dtype=float)[free] - G[np.ix_(free, held)] @ T[held]
+        T[free] = np.linalg.solve(G[np.ix_(free, free)], source)
+    return T
+
+
 def solve_transient(capacity, initial, power, fixed, links, dt, steps):
     """後退オイラー法 (陰解法) による非定常解析。
 
@@ -69,14 +110,7 @@ def solve_transient(capacity, initial, power, fixed, links, dt, steps):
     free = [i for i in range(n) if fixed[i] is None]
     held = [i for i in range(n) if fixed[i] is not None]
 
-    G = np.zeros((n, n))
-    for a, b, resistance in links:
-        if not resistance > 0:
-            raise ValueError("熱抵抗は正の値を入力してください")
-        g = 1.0 / resistance
-        G[a, a] += g; G[b, b] += g
-        G[a, b] -= g; G[b, a] -= g
-
+    G = conductance_matrix(n, links)
     history = np.empty((steps + 1, n))
     history[0] = [initial[i] if fixed[i] is None else fixed[i] for i in range(n)]
     history[:, held] = history[0, held]

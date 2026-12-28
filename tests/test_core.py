@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from lptn_core import Material, calc_resistance_mm, solve_transient, step_count
+from lptn_core import (Material, calc_resistance_mm, floating_nodes, solve_steady,
+                       solve_transient, step_count)
 
 
 class ResistanceTest(unittest.TestCase):
@@ -57,6 +58,27 @@ class TransientTest(unittest.TestCase):
         for bad in [(0, 1), (1, 0), (1, 10), (float("nan"), 1)]:
             with self.assertRaises(ValueError):
                 step_count(*bad)
+
+
+
+class SteadyTest(unittest.TestCase):
+    def test_series_network(self):
+        T = solve_steady([0, 0, 3], [20, None, None], [(0, 1, 1.0), (1, 2, 2.0)])
+        for actual, expected in zip(T, [20, 23, 29]):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_agrees_with_long_transient(self):
+        power, fixed = [0, 4, -1, 0], [20, None, None, 60]
+        links = [(0, 1, 1.5), (1, 2, 0.7), (2, 3, 3.0), (0, 2, 2.0)]
+        h = solve_transient([1, 5, 5, 1], [0] * 4, power, fixed, links, 1.0, 1000)
+        for a, b in zip(solve_steady(power, fixed, links), h[-1]):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_rejects_floating_nodes(self):
+        fixed, links = [20, None, None, None], [(0, 1, 1.0), (2, 3, 1.0)]
+        self.assertEqual(floating_nodes(fixed, links), [2, 3])
+        with self.assertRaises(ValueError):
+            solve_steady([0] * 4, fixed, links)
 
 
 if __name__ == "__main__":
