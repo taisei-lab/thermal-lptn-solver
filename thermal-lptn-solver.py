@@ -1,10 +1,11 @@
 import tkinter as tk
 from tkinter import messagebox, Toplevel, ttk, filedialog
 import numpy as np
-import matplotlib.pyplot as plt
+import matplotlib
 import matplotlib.colors as mcolors
 import matplotlib.cm as mcm
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
 import json
 
 from lptn_core import (MM3_TO_M3, Material, calc_resistance_mm, calc_resistance_parts,
@@ -41,7 +42,7 @@ class ThermalLink:
 
 # --- カラーマップユーティリティ ---
 def temp_to_hex(temp, t_min, t_max):
-    cmap = mcm.get_cmap(CMAP_NAME)
+    cmap = matplotlib.colormaps[CMAP_NAME]
     norm_val = 0.5 if t_max == t_min else np.clip((temp - t_min) / (t_max - t_min), 0.0, 1.0)
     r, g, b, _ = cmap(norm_val)
     return "#{:02x}{:02x}{:02x}".format(int(r*255), int(g*255), int(b*255))
@@ -154,6 +155,7 @@ class LinkSettingsWindow(Toplevel):
                 self.link.resistance = calc_resistance_mm(
                     self.link.area, self.link.l1, self.link.l2, m1, m2,
                     self.link.use_axis, self.link.contact_resistance)
+            self.result = True
             self.destroy()
         except Exception as e:
             messagebox.showerror("Error", f"入力値が正しくありません: {e}")
@@ -222,14 +224,15 @@ class ThermalEditor:
 
         self.graph_panel = tk.LabelFrame(self.right_panel, text="解析結果")
         self.graph_panel.pack(fill=tk.BOTH, expand=True)
-        self.fig, self.ax = plt.subplots(figsize=(4, 3.5), dpi=100)
+        # pyplot は隠しウィンドウを作り、閉じてもプロセスが残るため Figure を直接使う
+        self.fig = Figure(figsize=(4, 3.5), dpi=100); self.ax = self.fig.add_subplot()
         self.graph_canvas = FigureCanvasTkAgg(self.fig, master=self.graph_panel)
         self.graph_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
         # カラーバー
         self.cbar_panel = tk.LabelFrame(self.right_panel, text="温度スケール [°C]")
         self.cbar_panel.pack(fill=tk.X, padx=5, pady=(0,3))
-        self.cbar_fig, self.cbar_ax = plt.subplots(figsize=(4, 0.45), dpi=100)
+        self.cbar_fig = Figure(figsize=(4, 0.45), dpi=100); self.cbar_ax = self.cbar_fig.add_subplot()
         self.cbar_fig.subplots_adjust(left=0.05, right=0.95, top=0.85, bottom=0.4)
         self.cbar_canvas = FigureCanvasTkAgg(self.cbar_fig, master=self.cbar_panel)
         self.cbar_canvas.get_tk_widget().pack(fill=tk.X)
@@ -275,6 +278,16 @@ class ThermalEditor:
                 self.canvas.delete(node.temp_text_id)
                 node.temp_text_id = None
 
+    def clear_results(self):
+        """モデルが変わったら、古い解析結果を破棄して表示を初期状態に戻す"""
+        if self.last_history is None: return
+        self.last_history = None; self.last_dt = None
+        self.clear_colormap()
+        self.ax.clear(); self.graph_canvas.draw()
+        self.cbar_ax.clear(); self.cbar_canvas.draw()
+        self.time_slider.set(0); self.time_slider.config(to=1)
+        self.lbl_time.config(text="時刻: --- s")
+
     def toggle_colormap(self):
         if not self.last_history: return
         if self.colormap_visible.get():
@@ -285,8 +298,8 @@ class ThermalEditor:
     def draw_colorbar(self):
         self.cbar_ax.clear()
         norm = mcolors.Normalize(vmin=self.cmap_t_min, vmax=self.cmap_t_max)
-        cb = plt.colorbar(mcm.ScalarMappable(norm=norm, cmap=mcm.get_cmap(CMAP_NAME)),
-                          cax=self.cbar_ax, orientation="horizontal")
+        cb = self.cbar_fig.colorbar(mcm.ScalarMappable(norm=norm, cmap=matplotlib.colormaps[CMAP_NAME]),
+                                    cax=self.cbar_ax, orientation="horizontal")
         cb.set_label("Temperature [°C]", fontsize=8)
         cb.ax.tick_params(labelsize=7)
         self.cbar_canvas.draw()
@@ -396,6 +409,9 @@ class ThermalEditor:
         if d.result:
             name=d.result["名前"]
             if not name: return
+            if name!=mat_name and name in self.materials:
+                messagebox.showerror("エラー",f"材料 '{name}' はすでに存在します"); return
+            self.clear_results()
             if name!=mat_name:
                 for node in self.nodes.values():
                     if node.material_name==mat_name: node.material_name=name
@@ -422,6 +438,7 @@ class ThermalEditor:
             d=SettingsWindow(self.root,"ノード設定",fields,combo_list={"材料":list(self.materials.keys())})
             self.root.wait_window(d)
             if d.result:
+                self.clear_results()
                 n.name=d.result["名前"]; n.power=float(d.result["発熱[W]"])
                 n.fixed_temp=float(d.result["固定温度"]) if d.result["固定温度"] not in (None,"") else None
                 n.initial_temp=float(d.result["初期温度[℃]"]); n.volume=float(d.result["体積[mm3]"])
@@ -432,10 +449,14 @@ class ThermalEditor:
             for l in self.links:
                 if l.line_id==item:
                     d=LinkSettingsWindow(self.root,l,self.materials,self.nodes); self.root.wait_window(d)
+                    if d.result: self.clear_results()
 
     def delete_item(self, event=None):
+        # 入力欄での文字削除をノード削除と取り違えない
+        if event is not None and isinstance(event.widget,(tk.Entry,ttk.Entry)): return
         if not self.selected_item: return
         it,ty=self.selected_item
+        self.clear_results()
         if ty=="node":
             for l in self.links:
                 if l.node_a==it or l.node_b==it: self.canvas.delete(l.line_id)
@@ -454,9 +475,13 @@ class ThermalEditor:
         if it:
             if ty=="node": self.canvas.itemconfig(it,outline="red",width=2)
         else:
+            self.clear_results()
+            used={n.name for n in self.nodes.values()}; i=0
+            while f"N{i}" in used: i+=1
+            name=f"N{i}"
             nid=self.canvas.create_rectangle(event.x-30,event.y-20,event.x+30,event.y+20,fill="#e1f5fe",tags="node")
-            tid=self.canvas.create_text(event.x,event.y-4,text=f"N{len(self.nodes)}")
-            node=ThermalNode(nid,f"N{len(self.nodes)}"); node.text_id=tid; self.nodes[nid]=node
+            tid=self.canvas.create_text(event.x,event.y-4,text=name)
+            node=ThermalNode(nid,name); node.text_id=tid; self.nodes[nid]=node
 
     def on_drag(self, event):
         if self.selected_item and self.selected_item[1]=="node":
@@ -482,8 +507,9 @@ class ThermalEditor:
         it,ty=self.get_at(event.x,event.y)
         if self.connection_start and ty=="node" and it!=self.connection_start:
             lid=self.canvas.create_line(0,0,0,0,width=3,fill="#607d8b",tags="link")
-            self.links.append(ThermalLink(lid,self.connection_start,it))
+            self.links.append(ThermalLink(lid,self.connection_start,it)); self.clear_results()
             self.update_all_lines(); self.canvas.tag_lower(lid)
+        self.connection_start=None
 
     def get_at(self, x, y):
         for n in self.canvas.find_overlapping(x-2,y-2,x+2,y+2):
@@ -512,16 +538,27 @@ class ThermalEditor:
             d['b_idx']=list(self.nodes.keys()).index(l.node_b); data["links"].append(d)
         p=filedialog.asksaveasfilename(defaultextension=".json")
         if p:
-            with open(p,'w') as f: json.dump(data,f,indent=2)
+            with open(p,'w',encoding='utf-8') as f: json.dump(data,f,indent=2,ensure_ascii=False)
 
     def load_model(self):
         p=filedialog.askopenfilename(filetypes=[("JSON","*.json")])
         if not p: return
-        with open(p,'r') as f: data=json.load(f)
-        self.canvas.delete("all"); self.nodes={}; self.links=[]
+        # 現在のモデルを消す前に、ファイルの内容を確認する
+        try:
+            with open(p,'r',encoding='utf-8') as f: data=json.load(f)
+            materials={n:Material(**v) for n,v in data["materials"].items()}
+            for nd in data["nodes"]:
+                if nd["material_name"] not in materials: raise ValueError(f"材料 '{nd['material_name']}' が定義されていません")
+                nd["name"], nd["x"], nd["y"]
+            for ld in data["links"]:
+                if not all(0<=ld[k]<len(data["nodes"]) for k in ("a_idx","b_idx")): raise ValueError("接続先のノードがありません")
+        except (OSError,ValueError,KeyError,TypeError,AttributeError) as e:
+            messagebox.showerror("エラー",f"モデルを読み込めませんでした: {e}"); return
         if data.get("_unit","m")!="mm":
             if not messagebox.askyesno("単位不一致","mm単位として読み込みますか？"): return
-        self.materials={n:Material(**v) for n,v in data["materials"].items()}; self.update_mat_list_ui()
+        self.clear_results()
+        self.canvas.delete("all"); self.nodes={}; self.links=[]; self.selected_item=None
+        self.materials=materials; self.update_mat_list_ui()
         new_ids=[]
         for nd in data["nodes"]:
             x,y=nd.pop('x'),nd.pop('y')
@@ -532,14 +569,12 @@ class ThermalEditor:
             obj.text_id=tid; obj.temp_text_id=None; self.nodes[nid]=obj; new_ids.append(nid)
             if obj.fixed_temp is not None: self.canvas.itemconfig(nid,fill="#ffecb3")
         for ld in data["links"]:
-            try:
-                a_nid,b_nid=new_ids[ld.pop('a_idx')],new_ids[ld.pop('b_idx')]
-                lid=self.canvas.create_line(0,0,0,0,width=3,fill="#607d8b",tags="link")
-                obj=ThermalLink(lid,a_nid,b_nid)
-                for k,v in ld.items():
-                    if k not in ['node_a','node_b','line_id']: setattr(obj,k,v)
-                self.links.append(obj)
-            except: continue
+            a_nid,b_nid=new_ids[ld.pop('a_idx')],new_ids[ld.pop('b_idx')]
+            lid=self.canvas.create_line(0,0,0,0,width=3,fill="#607d8b",tags="link")
+            obj=ThermalLink(lid,a_nid,b_nid)
+            for k,v in ld.items():
+                if k not in ['node_a','node_b','line_id']: setattr(obj,k,v)
+            self.links.append(obj)
         self.update_all_lines(); self.canvas.tag_lower("link")
 
 
@@ -573,7 +608,7 @@ class SettingsWindow(Toplevel):
                 elif l=="固定温度" and val=="": res[l]=None
                 else: res[l]=float(val)
             self.result=res; self.destroy()
-        except: messagebox.showerror("Error","数値入力に誤りがあります")
+        except ValueError: messagebox.showerror("Error","数値入力に誤りがあります")
 
 if __name__ == "__main__":
     root=tk.Tk(); root.geometry("1350x750")
