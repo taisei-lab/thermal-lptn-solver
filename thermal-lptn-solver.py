@@ -7,11 +7,13 @@ import matplotlib.cm as mcm
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 from matplotlib.font_manager import fontManager
+import copy
 import json
 import math
 
-from lptn_core import (MM3_TO_M3, Material, calc_resistance_mm, calc_resistance_parts,
-                       floating_nodes, solve_steady, solve_transient, step_count)
+from lptn_core import (MM3_TO_M3, Material, PowerProfile, calc_resistance_mm, calc_resistance_parts,
+                       convection_resistance, floating_nodes, parse_power_csv, radiation_coefficient,
+                       radiation_heat_flow, solve_steady, solve_transient, step_count)
 
 CMAP_NAME = "coolwarm"   # 青(冷)→赤(熱)
 
@@ -27,12 +29,19 @@ class ThermalNode:
         self.canvas_id    = canvas_id
         self.name         = name
         self.power        = 0.0
+        self.power_mode   = "Constant"   # PowerProfile の mode
+        self.power_period = 60.0         # [s]
+        self.power_on_time = 30.0        # [s]
+        self.power_table  = []           # [[時刻 [s], 発熱 [W]], ...]
         self.fixed_temp   = None
         self.material_name = "Aluminum"
         self.volume       = 100000.0
         self.initial_temp = 25.0
         self.text_id      = None
         self.temp_text_id = None   # 温度表示用テキストID
+
+    def power_profile(self):
+        return PowerProfile(self.power_mode, self.power, self.power_period, self.power_on_time, self.power_table)
 
 class ThermalLink:
     def __init__(self, line_id, node_a, node_b):
@@ -49,6 +58,8 @@ class ThermalLink:
         self.l1    = 5.0
         self.l2    = 5.0
         self.contact_resistance = 0.0  # [m²K/W]
+        self.heat_transfer_coef = 10.0 # 対流の熱伝達率 [W/m²K]
+        self.emissivity = 0.9          # 放射率 (形態係数を含めた有効値)
 
 
 # --- カラーマップユーティリティ ---
@@ -64,8 +75,47 @@ def contrast_color(hex_color):
     return "black" if (0.299*r + 0.587*g + 0.114*b) > 128 else "white"
 
 
+# --- リンクの種類 ---
+LINK_MODES = {   # 値: (表示名, 線の色, 破線)
+    "Direct":     ("熱抵抗を直接入力", "#607d8b", ()),
+    "Shape":      ("形状から計算（伝導）", "#607d8b", ()),
+    "Convection": ("対流", "#1e88e5", ()),
+    "Radiation":  ("放射", "#f57c00", (6,4)),
+}
+
+def link_resistance(link, nodes, materials):
+    """リンクの熱抵抗 [K/W]。放射は温度によって変わるため None を返す"""
+    if link.calc_mode == "Radiation":
+        radiation_coefficient(link.area, link.emissivity)   # 入力値の検証
+        return None
+    if link.calc_mode == "Convection":
+        link.resistance = convection_resistance(link.area, link.heat_transfer_coef)
+    elif link.calc_mode == "Shape":
+        m1 = materials[nodes[link.node_a].material_name]
+        m2 = materials[nodes[link.node_b].material_name]
+        link.resistance = calc_resistance_mm(link.area, link.l1, link.l2, m1, m2, link.use_axis, link.contact_resistance)
+    elif not link.resistance > 0:
+        raise ValueError("熱抵抗は正の値を入力してください")
+    return link.resistance
+
+
+def read_number(text, label):
+    try: value = float(text)
+    except ValueError: value = math.nan
+    if not math.isfinite(value): raise ValueError(f"{label} には数値を入力してください")
+    return value
+
+
 # --- リンク設定専用ウィンドウ ---
 class LinkSettingsWindow(Toplevel):
+    FIELDS = {
+        "Direct":     [("resistance", "抵抗 [K/W]")],
+        "Shape":      [("area", "面積 A [mm²]"), ("l1", "長さ L1 [mm]"), ("l2", "長さ L2 [mm]"),
+                       ("contact_resistance", "接触熱抵抗 Rc [m²K/W] (0 = なし)")],
+        "Convection": [("area", "面積 A [mm²]"), ("heat_transfer_coef", "熱伝達率 h [W/m²K]")],
+        "Radiation":  [("area", "面積 A [mm²]"), ("emissivity", "放射率 ε (0～1、形態係数を含む)")],
+    }
+
     def __init__(self, parent, link, materials, nodes):
         super().__init__(parent)
         self.title("リンク設定")
@@ -73,103 +123,149 @@ class LinkSettingsWindow(Toplevel):
         self.result = None
         self.grab_set()
 
-        tk.Label(self, text="Mode:").grid(row=0, column=0, padx=10, pady=5)
-        self.combo_mode = ttk.Combobox(self, values=["Direct","Shape"], state="readonly")
-        self.combo_mode.set(link.calc_mode)
+        tk.Label(self, text="種類:").grid(row=0, column=0, padx=10, pady=5, sticky="e")
+        self.combo_mode = ttk.Combobox(self, values=[m[0] for m in LINK_MODES.values()], state="readonly")
+        self.combo_mode.set(LINK_MODES[link.calc_mode][0])
         self.combo_mode.grid(row=0, column=1, padx=10, pady=5)
         self.combo_mode.bind("<<ComboboxSelected>>", self.refresh_ui)
-
         self.input_frame = tk.Frame(self)
         self.input_frame.grid(row=1, column=0, columnspan=2, padx=10, pady=5)
-
-        self.lbl_res_val = tk.Label(self, text="抵抗: --- K/W", fg="blue", font=("Arial",9,"bold"))
+        self.lbl_res_val = tk.Label(self, fg="blue", font=("Arial",9,"bold"))
         self.lbl_res_val.grid(row=2, column=0, columnspan=2, pady=5)
-        self.lbl_breakdown = tk.Label(self, text="", fg="#555555", font=("Arial",8))
-        self.lbl_breakdown.grid(row=3, column=0, columnspan=2, pady=2)
-
-        self.entries = {}
-        self.refresh_ui()
+        self.lbl_breakdown = tk.Label(self, fg="#555555", font=("Arial",8))
+        self.lbl_breakdown.grid(row=3, column=0, columnspan=2, pady=2, padx=10)
         tk.Button(self, text="OK", command=self.on_ok, width=15).grid(row=4, columnspan=2, pady=10)
+        self.refresh_ui()
 
-    def clear_frame(self):
-        for w in self.input_frame.winfo_children(): w.destroy()
-        self.entries = {}
+    def mode(self):
+        return next(k for k,m in LINK_MODES.items() if m[0] == self.combo_mode.get())
 
     def refresh_ui(self, event=None):
-        self.clear_frame()
-        mode = self.combo_mode.get()
-        if mode == "Direct":
-            self.add_entry("抵抗 [K/W]", self.link.resistance)
-            self.lbl_res_val.grid_remove(); self.lbl_breakdown.grid_remove()
-        elif mode == "Shape":
-            self.add_entry("面積 A [mm²]", self.link.area)
-            self.add_entry("長さ L1 [mm]", self.link.l1)
-            self.add_entry("長さ L2 [mm]", self.link.l2)
+        for w in self.input_frame.winfo_children(): w.destroy()
+        self.entries = {}; self.combo_axis = None
+        for row,(attr,label) in enumerate(self.FIELDS[self.mode()]):
+            tk.Label(self.input_frame, text=label).grid(row=row, column=0, sticky="e", pady=2, padx=(0,5))
+            e = tk.Entry(self.input_frame, width=14); e.insert(0, str(getattr(self.link, attr)))
+            e.grid(row=row, column=1, pady=2)
+            e.bind("<KeyRelease>", self.update_preview)
+            self.entries[attr] = (label, e)
+        if self.mode() == "Shape":
             row = len(self.entries)
-            tk.Frame(self.input_frame, height=1, bg="#cccccc").grid(row=row, column=0, columnspan=2, sticky="ew", pady=(8,2))
-            tk.Label(self.input_frame, text="── 接触熱抵抗 ──", fg="#666666", font=("Arial",8)).grid(row=row+1, column=0, columnspan=2, pady=(0,4))
-            tk.Label(self.input_frame, text="接触熱抵抗 Rc [m²K/W]:").grid(row=row+2, column=0, sticky="e", pady=2)
-            self.entry_contact = tk.Entry(self.input_frame, width=12)
-            self.entry_contact.insert(0, str(self.link.contact_resistance))
-            self.entry_contact.grid(row=row+2, column=1, pady=2)
-            self.entry_contact.bind("<KeyRelease>", lambda ev: self.update_calc_res())
-            tk.Label(self.input_frame, text="(0 = なし)", fg="#888888", font=("Arial",8)).grid(row=row+3, column=1, sticky="w")
-            tk.Label(self.input_frame, text="使用する軸:").grid(row=row+4, column=0, sticky="e", pady=2)
-            self.combo_axis = ttk.Combobox(self.input_frame, values=["Default","X","Y","Z"], state="readonly")
+            tk.Label(self.input_frame, text="使用する軸").grid(row=row, column=0, sticky="e", pady=2, padx=(0,5))
+            self.combo_axis = ttk.Combobox(self.input_frame, values=["Default","X","Y","Z"], state="readonly", width=11)
             self.combo_axis.set(self.link.use_axis)
-            self.combo_axis.grid(row=row+4, column=1, pady=2)
-            self.combo_axis.bind("<<ComboboxSelected>>", lambda ev: self.update_calc_res())
-            self.lbl_res_val.grid(); self.lbl_breakdown.grid()
-            self.update_calc_res()
+            self.combo_axis.grid(row=row, column=1, pady=2)
+            self.combo_axis.bind("<<ComboboxSelected>>", self.update_preview)
+        self.update_preview()
 
-    def add_entry(self, label, value):
-        row = len(self.entries)
-        tk.Label(self.input_frame, text=label).grid(row=row, column=0, sticky="e", pady=2)
-        e = tk.Entry(self.input_frame); e.insert(0, str(value))
-        e.grid(row=row, column=1, pady=2)
-        e.bind("<KeyRelease>", lambda ev: self.update_calc_res())
-        self.entries[label] = e
+    def edited_link(self):
+        """入力内容を反映したリンクの複製。入力に誤りがあれば ValueError"""
+        link = copy.copy(self.link); link.calc_mode = self.mode()
+        for attr,(label,e) in self.entries.items(): setattr(link, attr, read_number(e.get(), label))
+        if self.combo_axis: link.use_axis = self.combo_axis.get()
+        link_resistance(link, self.nodes, self.materials)
+        return link
 
-    def update_calc_res(self):
+    def update_preview(self, event=None):
+        detail = ""
         try:
-            if self.combo_mode.get() == "Shape":
-                a  = float(self.entries["面積 A [mm²]"].get())
-                l1 = float(self.entries["長さ L1 [mm]"].get())
-                l2 = float(self.entries["長さ L2 [mm]"].get())
-                rc = float(self.entry_contact.get())
-                axis = self.combo_axis.get()
-                m1 = self.materials[self.nodes[self.link.node_a].material_name]
-                m2 = self.materials[self.nodes[self.link.node_b].material_name]
-                r1, r_c, r2 = calc_resistance_parts(a, l1, l2, m1, m2, axis, rc)
-                self.lbl_res_val.config(text=f"合計抵抗: {r1+r_c+r2:.4f} K/W")
-                if rc > 0:
-                    self.lbl_breakdown.config(text=f"R_mat1={r1:.4f}  +  R_contact={r_c:.4f}  +  R_mat2={r2:.4f}")
-                else:
-                    self.lbl_breakdown.config(text=f"R_mat1={r1:.4f}  +  R_mat2={r2:.4f}  (接触抵抗なし)")
-        except Exception:
-            self.lbl_res_val.config(text="計算エラー: 数値を確認")
-            self.lbl_breakdown.config(text="")
+            link = self.edited_link()
+            if link.calc_mode == "Radiation":
+                r = 1 / (4 * radiation_coefficient(link.area, link.emissivity) * 298.15**3)
+                total = f"25°C付近での抵抗の目安: {r:.4g} K/W"
+                detail = "熱流量は εσA(Ta⁴ - Tb⁴)。温度に応じて毎回計算します"
+            else:
+                total = f"合計抵抗: {link.resistance:.4f} K/W"
+            if link.calc_mode == "Shape":
+                r1, rc, r2 = calc_resistance_parts(
+                    link.area, link.l1, link.l2, self.materials[self.nodes[link.node_a].material_name],
+                    self.materials[self.nodes[link.node_b].material_name], link.use_axis, link.contact_resistance)
+                detail = (f"R_mat1={r1:.4f}  +  R_contact={rc:.4f}  +  R_mat2={r2:.4f}" if rc > 0 else
+                          f"R_mat1={r1:.4f}  +  R_mat2={r2:.4f}  (接触抵抗なし)")
+        except ValueError as e:
+            total, detail = "計算エラー", str(e)
+        self.lbl_res_val.config(text=total); self.lbl_breakdown.config(text=detail)
 
     def on_ok(self):
         try:
-            mode = self.combo_mode.get(); self.link.calc_mode = mode
-            if mode == "Direct":
-                self.link.resistance = float(self.entries["抵抗 [K/W]"].get())
-            elif mode == "Shape":
-                self.link.area = float(self.entries["面積 A [mm²]"].get())
-                self.link.l1   = float(self.entries["長さ L1 [mm]"].get())
-                self.link.l2   = float(self.entries["長さ L2 [mm]"].get())
-                self.link.contact_resistance = float(self.entry_contact.get())
-                self.link.use_axis = self.combo_axis.get()
-                m1 = self.materials[self.nodes[self.link.node_a].material_name]
-                m2 = self.materials[self.nodes[self.link.node_b].material_name]
-                self.link.resistance = calc_resistance_mm(
-                    self.link.area, self.link.l1, self.link.l2, m1, m2,
-                    self.link.use_axis, self.link.contact_resistance)
-            self.result = True
-            self.destroy()
-        except Exception as e:
-            messagebox.showerror("Error", f"入力値が正しくありません: {e}")
+            vars(self.link).update(vars(self.edited_link()))
+        except ValueError as e:
+            messagebox.showerror("エラー", str(e), parent=self); return
+        self.result = True
+        self.destroy()
+
+
+# --- ノード設定専用ウィンドウ ---
+class NodeSettingsWindow(Toplevel):
+    POWER_MODES = {"Constant": "一定", "OnOff": "ON/OFF の繰り返し", "Table": "CSVから読込"}
+    FIELDS = [("name","名前"), ("power_mode","発熱パターン"), ("power","発熱 [W] (冷却は負の値)"),
+              ("power_period","周期 [s]"), ("power_on_time","ON時間 [s] (周期の先頭)"), ("power_table","発熱データ"),
+              ("fixed_temp","固定温度 [°C] (空欄 = 固定しない)"), ("initial_temp","初期温度 [°C]"),
+              ("volume","体積 [mm³]"), ("material_name","材料")]
+    POWER_ROWS = {"Constant": {"power"}, "OnOff": {"power","power_period","power_on_time"}, "Table": {"power_table"}}
+
+    def __init__(self, parent, node, materials):
+        super().__init__(parent)
+        self.title("ノード設定"); self.grab_set()
+        self.node = node; self.result = None; self.power_table = node.power_table
+        self.rows = {}
+        for row,(attr,label) in enumerate(self.FIELDS):
+            value = getattr(node, attr)
+            if attr == "power_mode":
+                w = ttk.Combobox(self, values=list(self.POWER_MODES.values()), state="readonly")
+                w.set(self.POWER_MODES[value]); w.bind("<<ComboboxSelected>>", self.refresh_ui)
+            elif attr == "material_name":
+                w = ttk.Combobox(self, values=sorted(materials), state="readonly"); w.set(value)
+            elif attr == "power_table":
+                w = tk.Frame(self)
+                tk.Button(w, text="CSVを選択...", command=self.load_csv).pack(anchor="w")
+                self.lbl_table = tk.Label(w, fg="#555555", font=("Arial",8), justify=tk.LEFT); self.lbl_table.pack(anchor="w")
+            else:
+                w = tk.Entry(self, width=23); w.insert(0, "" if value is None else str(value))
+            lbl = tk.Label(self, text=label)
+            lbl.grid(row=row, column=0, padx=10, pady=5, sticky="e"); w.grid(row=row, column=1, padx=10, pady=5, sticky="w")
+            self.rows[attr] = (lbl, w)
+        tk.Button(self, text="OK", command=self.on_ok, width=10).grid(row=len(self.FIELDS), columnspan=2, pady=10)
+        self.refresh_ui()
+
+    def power_mode(self):
+        return next(k for k,label in self.POWER_MODES.items() if label == self.rows["power_mode"][1].get())
+
+    def refresh_ui(self, event=None):
+        shown = self.POWER_ROWS[self.power_mode()]
+        for attr in ("power","power_period","power_on_time","power_table"):
+            for w in self.rows[attr]: w.grid() if attr in shown else w.grid_remove()
+        t = self.power_table
+        self.lbl_table.config(text="1列目: 時刻 [s]、2列目: 発熱 [W]" if not t else
+                              f"{len(t)}行、{t[0][0]:g}～{t[-1][0]:g} s、{min(p for _,p in t):g}～{max(p for _,p in t):g} W")
+
+    def load_csv(self):
+        p = filedialog.askopenfilename(parent=self, filetypes=[("CSV","*.csv"),("すべてのファイル","*.*")])
+        if not p: return
+        try:
+            with open(p,"rb") as f: raw = f.read()
+            try: text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError: text = raw.decode("cp932")   # Excel で保存した日本語 CSV
+            self.power_table = parse_power_csv(text)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("エラー", f"CSVを読み込めませんでした: {e}", parent=self); return
+        self.refresh_ui()
+
+    def on_ok(self):
+        labels = dict(self.FIELDS); mode = self.power_mode()
+        res = {"power_mode": mode, "power_table": self.power_table}
+        try:
+            for attr in ("name","material_name"): res[attr] = self.rows[attr][1].get()
+            numbers = ["initial_temp","volume", *(self.POWER_ROWS[mode] - {"power_table"})]
+            for attr in numbers: res[attr] = read_number(self.rows[attr][1].get(), labels[attr])
+            fixed = self.rows["fixed_temp"][1].get().strip()
+            res["fixed_temp"] = read_number(fixed, labels["fixed_temp"]) if fixed else None
+            if res["volume"] <= 0: raise ValueError("体積は正の値を入力してください")
+            edited = copy.copy(self.node); vars(edited).update(res); edited.power_profile()
+        except ValueError as e:
+            messagebox.showerror("エラー", str(e), parent=self); return
+        self.result = res
+        self.destroy()
 
 
 # --- メインエディタ ---
@@ -187,7 +283,9 @@ class ThermalEditor:
         self.last_history = None; self.last_dt = None   # 定常解析の結果では last_dt は None
         self.hidden_nodes = set(); self.time_cursor = None
         self.cmap_t_min = None; self.cmap_t_max = None
+        self.undo_stack = []; self.redo_stack = []
         self.setup_ui()
+        self.current_state = self.serialize()
 
     def setup_ui(self):
         toolbar = tk.Frame(self.root, bg="#eceff1", pady=5)
@@ -201,12 +299,16 @@ class ThermalEditor:
         tk.Button(toolbar, text="解析実行", command=self.solve, bg="#1976D2", fg="white").pack(side=tk.LEFT, padx=10)
         tk.Button(toolbar, text="定常解析", command=self.solve_steady_state, bg="#00796B", fg="white").pack(side=tk.LEFT, padx=5)
         tk.Button(toolbar, text="CSV出力", command=self.export_csv, bg="#388E3C", fg="white").pack(side=tk.LEFT, padx=5)
+        self.btn_undo = tk.Button(toolbar, text="↶ 元に戻す", command=self.undo, state=tk.DISABLED)
+        self.btn_undo.pack(side=tk.LEFT, padx=(10,2))
+        self.btn_redo = tk.Button(toolbar, text="↷ やり直し", command=self.redo, state=tk.DISABLED)
+        self.btn_redo.pack(side=tk.LEFT, padx=2)
         self.colormap_visible = tk.BooleanVar(value=True)
         tk.Checkbutton(toolbar, text="カラーマップ表示", variable=self.colormap_visible,
                        bg="#eceff1", command=self.toggle_colormap).pack(side=tk.LEFT, padx=10)
         self.link_labels_visible = tk.BooleanVar(value=True)
         tk.Checkbutton(toolbar, text="熱抵抗・熱流量表示", variable=self.link_labels_visible,
-                       bg="#eceff1", command=self.update_link_labels).pack(side=tk.LEFT, padx=5)
+                       bg="#eceff1", command=self.update_links).pack(side=tk.LEFT, padx=5)
 
         self.main_pane = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED, sashwidth=4)
         self.main_pane.pack(fill=tk.BOTH, expand=True)
@@ -231,6 +333,9 @@ class ThermalEditor:
         self.canvas.bind("<Button-3>",        self.start_conn)
         self.canvas.bind("<B3-Motion>",       self.draw_conn)
         self.canvas.bind("<ButtonRelease-3>", self.end_conn)
+        self.canvas.bind("<ButtonRelease-1>", lambda ev: self.record())
+        for key,action in (("z",self.undo),("Z",self.undo),("y",self.redo),("Y",self.redo)):   # 大文字は CapsLock 用
+            self.root.bind(f"<Control-{key}>", action)
         self.root.bind("<Delete>",    self.delete_item)
         self.root.bind("<BackSpace>", self.delete_item)
         self.main_pane.add(self.canvas_frame, width=450)
@@ -306,7 +411,7 @@ class ThermalEditor:
         """モデルが変わったら、古い解析結果を破棄して表示を初期状態に戻す"""
         if self.last_history is None: return
         self.last_history = None; self.last_dt = None
-        self.clear_colormap(); self.update_link_labels()
+        self.clear_colormap(); self.update_links()
         self.draw_graph()
         self.cbar_ax.clear(); self.cbar_canvas.draw()
         self.time_slider.set(0); self.time_slider.config(to=1)
@@ -335,14 +440,15 @@ class ThermalEditor:
     def show_step(self, step):
         """指定ステップの時刻・ノード温度・熱流量を表示する"""
         if self.last_dt is None:
-            self.lbl_time.config(text="定常状態")
+            varying = any(n.power_mode != "Constant" for n in self.nodes.values())
+            self.lbl_time.config(text="定常状態（時間変化する発熱は平均値で計算）" if varying else "定常状態")
         else:
             self.lbl_time.config(text=f"時刻: {step * self.last_dt:.1f} s")
             if self.time_cursor is not None:
                 self.time_cursor.set_xdata([step * self.last_dt] * 2); self.graph_canvas.draw_idle()
         if self.colormap_visible.get():
             self.apply_colormap(step)
-        self.update_link_labels(step)
+        self.update_links(step)
 
     # ── グラフ ───────────────────────────────────────────────
 
@@ -389,38 +495,51 @@ class ThermalEditor:
 
     # ── リンクの熱抵抗・熱流量表示 ───────────────────────────
 
-    def link_resistance(self, l):
-        if l.calc_mode == "Shape":
-            m1 = self.materials[self.nodes[l.node_a].material_name]
-            m2 = self.materials[self.nodes[l.node_b].material_name]
-            l.resistance = calc_resistance_mm(l.area,l.l1,l.l2,m1,m2,l.use_axis,l.contact_resistance)
-        return l.resistance
+    def link_heat_flow(self, l, step):
+        """node_a から node_b へ流れる熱流量 [W]"""
+        ta, tb = self.last_history[l.node_a][step], self.last_history[l.node_b][step]
+        if l.calc_mode == "Radiation":
+            return radiation_heat_flow(radiation_coefficient(l.area, l.emissivity), ta, tb)
+        return (ta - tb) / link_resistance(l, self.nodes, self.materials)
 
     def delete_link_items(self, l):
         for item in (l.line_id, l.label_id, l.arrow_id, l.plate_id):
             if item is not None: self.canvas.delete(item)
 
-    def update_link_labels(self, step=None):
-        """各リンクに熱抵抗と、解析後は熱流量 [W] とその向きを表示する"""
+    def update_links(self, step=None):
+        """リンクの線を引き直し、熱抵抗と、解析後は熱流量 [W] とその向きを表示する"""
         if step is None: step = self.time_slider.get()
+        parallel = {}   # 同じノード間のリンク (対流と放射など) をまとめる
+        for l in self.links: parallel.setdefault(frozenset((l.node_a,l.node_b)), []).append(l)
         for l in self.links:
             if l.label_id is None:
                 l.label_id = self.canvas.create_text(0,0,font=("Arial",8),fill="#37474f",justify=tk.CENTER,tags="link_label")
                 l.arrow_id = self.canvas.create_line(0,0,0,0,width=3,fill="#d84315",arrow=tk.LAST,
                                                      arrowshape=(12,14,6),tags="link_label")
                 l.plate_id = self.canvas.create_rectangle(0,0,0,0,fill="white",outline="",tags="link_label")
+            _,color,dash = LINK_MODES[l.calc_mode]
+            self.canvas.itemconfig(l.line_id, fill=color, dash=dash)
+            x1,y1 = self.get_center(l.node_a); x2,y2 = self.get_center(l.node_b)
+            length = math.hypot(x2-x1,y2-y1) or 1.0
+            ux,uy = (x2-x1)/length,(y2-y1)/length
+            # 線の上側を向く法線。並行するリンクで一致するよう、向きによらず決める
+            nx,ny = (uy,-ux) if (ux,uy) > (0,0) else (-uy,ux)
+            group = parallel[frozenset((l.node_a,l.node_b))]
+            shift = ((len(group)-1)/2 - group.index(l)) * (16 if len(group) == 2 else 44)
+            mx,my = (x1+x2)/2 + nx*shift, (y1+y2)/2 + ny*shift
+            bend = length*0.2   # 並行するリンクは、中央部分だけをずらした折れ線にする
+            self.canvas.coords(l.line_id, *((x1,y1,x2,y2) if shift == 0 else
+                               (x1,y1, mx-ux*bend,my-uy*bend, mx+ux*bend,my+uy*bend, x2,y2)))
             visible = self.link_labels_visible.get()
             for item in (l.label_id, l.plate_id):
                 self.canvas.itemconfig(item, state=tk.NORMAL if visible else tk.HIDDEN)
             self.canvas.itemconfig(l.arrow_id, state=tk.HIDDEN)
             if not visible: continue
-            x1,y1 = self.get_center(l.node_a); x2,y2 = self.get_center(l.node_b)
-            mx,my = (x1+x2)/2,(y1+y2)/2; length = math.hypot(x2-x1,y2-y1) or 1.0
-            ux,uy = (x2-x1)/length,(y2-y1)/length
             try:
-                r = self.link_resistance(l); text = f"{r:.3g} K/W"
+                r = link_resistance(l, self.nodes, self.materials)
+                text = f"放射 ε={l.emissivity:g}" if r is None else f"{r:.3g} K/W"
                 if self.last_history:
-                    q = (self.last_history[l.node_a][step] - self.last_history[l.node_b][step]) / r
+                    q = self.link_heat_flow(l, step)
                     text += f"\n{abs(q):.3g} W"
                     if abs(q) > 1e-6:
                         d = 8 if q > 0 else -8   # 高温側から低温側へ
@@ -429,9 +548,9 @@ class ThermalEditor:
             except (ValueError, ZeroDivisionError):
                 text = "抵抗エラー"
             self.canvas.itemconfig(l.label_id, text=text)
-            # 線に重ならないよう、文字の大きさに応じて線の上側へずらす
+            # 線に重ならないよう、文字の大きさに応じて線の外側へずらす
             x0,y0,x3,y3 = self.canvas.bbox(l.label_id)
-            nx,ny = (uy,-ux) if ux >= 0 else (-uy,ux)
+            if shift < 0: nx,ny = -nx,-ny   # 下側にずらした線のラベルは下側に置く
             offset = abs(nx)*(x3-x0)/2 + abs(ny)*(y3-y0)/2 + 7
             self.canvas.coords(l.label_id, mx+nx*offset, my+ny*offset)
             self.canvas.coords(l.plate_id, *self.canvas.bbox(l.label_id))
@@ -449,31 +568,38 @@ class ThermalEditor:
         if all(n.fixed_temp is None for n in nodes):
             raise ValueError("固定温度ノードが1つもありません")
         index = {nid:i for i,nid in enumerate(self.nodes)}
-        links = [(index[l.node_a], index[l.node_b], self.link_resistance(l)) for l in self.links]
-        return nodes, [n.power for n in nodes], [n.fixed_temp for n in nodes], links
+        links, radiation = [], []
+        for l in self.links:
+            a, b, r = index[l.node_a], index[l.node_b], link_resistance(l, self.nodes, self.materials)
+            if r is None: radiation.append((a, b, radiation_coefficient(l.area, l.emissivity)))
+            else: links.append((a, b, r))
+        return nodes, [n.power_profile() for n in nodes], [n.fixed_temp for n in nodes], links, radiation
 
     def solve(self):
         try:
             dt    = float(self.ent_dt.get())
             steps = step_count(float(self.ent_total_time.get()), dt)
-            nodes, power, fixed, links = self.model_arrays()
+            nodes, profiles, fixed, links, radiation = self.model_arrays()
+            edges = np.arange(steps + 1) * dt
+            power = np.column_stack([p.averages(edges) for p in profiles])
             mats  = [self.materials[n.material_name] for n in nodes]
             temps = solve_transient(
                 capacity=[m.rho * m.cp * n.volume * MM3_TO_M3 for n,m in zip(nodes,mats)],
                 initial=[n.initial_temp for n in nodes],
-                power=power, fixed=fixed, links=links, dt=dt, steps=steps)
+                power=power, fixed=fixed, links=links, dt=dt, steps=steps, radiation=radiation)
             self.show_results(temps, dt)
         except Exception as e:
             messagebox.showerror("エラー", str(e))
 
     def solve_steady_state(self):
         try:
-            nodes, power, fixed, links = self.model_arrays()
-            floating = floating_nodes(fixed, links)
+            nodes, profiles, fixed, links, radiation = self.model_arrays()
+            floating = floating_nodes(fixed, links + radiation)
             if floating:
                 raise ValueError("次のノードは固定温度ノードにつながっていないため、定常温度が定まりません:\n"
                                  + ", ".join(nodes[i].name for i in floating))
-            self.show_results(solve_steady(power, fixed, links)[np.newaxis, :], None)
+            temps = solve_steady([p.mean() for p in profiles], fixed, links, radiation)
+            self.show_results(temps[np.newaxis, :], None)
         except Exception as e:
             messagebox.showerror("エラー", str(e))
 
@@ -488,6 +614,35 @@ class ThermalEditor:
         self.draw_colorbar()
         self.draw_graph()
         self.show_step(last)
+
+    # ── 元に戻す / やり直し ──────────────────────────────────
+
+    def record(self):
+        """モデルが変わっていれば、変更前の状態を履歴に積む。編集操作の最後に呼ぶ"""
+        state = self.serialize()
+        if state == self.current_state: return
+        self.undo_stack = (self.undo_stack + [self.current_state])[-100:]
+        self.redo_stack = []; self.current_state = state
+        self.update_undo_buttons()
+
+    def undo(self, event=None): self.step_history(event, self.undo_stack, self.redo_stack)
+
+    def redo(self, event=None): self.step_history(event, self.redo_stack, self.undo_stack)
+
+    def step_history(self, event, source, destination):
+        if event is not None and isinstance(event.widget,(tk.Entry,ttk.Entry)): return
+        if not source: return
+        hidden = {self.nodes[nid].name for nid in self.hidden_nodes if nid in self.nodes}
+        destination.append(self.current_state)
+        self.current_state = source.pop()
+        data = json.loads(self.current_state)
+        self.restore(data, {n:Material(**v) for n,v in data["materials"].items()})
+        self.hidden_nodes = {nid for nid,n in self.nodes.items() if n.name in hidden}
+        self.update_undo_buttons()
+
+    def update_undo_buttons(self):
+        self.btn_undo.config(state=tk.NORMAL if self.undo_stack else tk.DISABLED)
+        self.btn_redo.config(state=tk.NORMAL if self.redo_stack else tk.DISABLED)
 
     # ── ユーティリティ ───────────────────────────────────────
 
@@ -523,7 +678,7 @@ class ThermalEditor:
             if name in self.materials: messagebox.showerror("エラー",f"材料 '{name}' はすでに存在します"); return
             self.materials[name]=Material(name,d.result["k [W/mK]"],d.result["rho [kg/m3]"],d.result["cp [J/kgK]"],
                                           mode=d.result["モード"],kx=d.result["kx"],ky=d.result["ky"],kz=d.result["kz"])
-            self.update_mat_list_ui()
+            self.update_mat_list_ui(); self.record()
 
     def edit_material_action(self, event=None):
         selected=self.mat_list.curselection()
@@ -544,8 +699,8 @@ class ThermalEditor:
                 del self.materials[mat_name]
             self.materials[name]=Material(name,d.result["k [W/mK]"],d.result["rho [kg/m3]"],d.result["cp [J/kgK]"],
                                           mode=d.result["モード"],kx=d.result["kx"],ky=d.result["ky"],kz=d.result["kz"])
-            self.update_link_labels()
-            self.update_mat_list_ui()
+            self.update_links()
+            self.update_mat_list_ui(); self.record()
 
     def delete_material_action(self):
         selected=self.mat_list.curselection()
@@ -554,30 +709,25 @@ class ThermalEditor:
         in_use=[n.name for n in self.nodes.values() if n.material_name==mat_name]
         if in_use: messagebox.showerror("エラー",f"この材料はノード({', '.join(in_use)})で使用中のため削除できません"); return
         if messagebox.askyesno("確認",f"材料 '{mat_name}' を削除しますか？"):
-            del self.materials[mat_name]; self.update_mat_list_ui()
+            del self.materials[mat_name]; self.update_mat_list_ui(); self.record()
 
     def on_double_click(self, event):
         item,itype=self.get_at(event.x,event.y)
         if itype=="node":
             n=self.nodes[item]
-            fields={"名前":n.name,"発熱[W]":n.power,"固定温度":n.fixed_temp if n.fixed_temp is not None else "",
-                    "初期温度[℃]":n.initial_temp,"体積[mm3]":n.volume,"材料":n.material_name}
-            d=SettingsWindow(self.root,"ノード設定",fields,combo_list={"材料":list(self.materials.keys())})
+            d=NodeSettingsWindow(self.root,n,self.materials)
             self.root.wait_window(d)
             if d.result:
                 self.clear_results()
-                n.name=d.result["名前"]; n.power=float(d.result["発熱[W]"])
-                n.fixed_temp=float(d.result["固定温度"]) if d.result["固定温度"] not in (None,"") else None
-                n.initial_temp=float(d.result["初期温度[℃]"]); n.volume=float(d.result["体積[mm3]"])
-                n.material_name=d.result["材料"]
+                vars(n).update(d.result)
                 self.canvas.itemconfig(item, fill="#ffecb3" if n.fixed_temp is not None else "#e1f5fe")
                 self.canvas.itemconfig(n.text_id, text=n.name)
-                self.update_link_labels()
+                self.update_links(); self.record()
         elif itype=="link":
             for l in self.links:
                 if l.line_id==item:
                     d=LinkSettingsWindow(self.root,l,self.materials,self.nodes); self.root.wait_window(d)
-                    if d.result: self.clear_results(); self.update_link_labels()
+                    if d.result: self.clear_results(); self.update_links(); self.record()
 
     def delete_item(self, event=None):
         # 入力欄での文字削除をノード削除と取り違えない
@@ -596,9 +746,10 @@ class ThermalEditor:
             for l in self.links:
                 if l.line_id==it: self.delete_link_items(l)
             self.links=[l for l in self.links if l.line_id!=it]
-        self.selected_item=None
+        self.selected_item=None; self.update_links(); self.record()
 
     def on_click(self, event):
+        self.canvas.focus_set()   # 入力欄にカーソルが残っていても Delete や Ctrl+Z を使えるようにする
         for nid in self.nodes: self.canvas.itemconfig(nid,outline="black",width=1)
         it,ty=self.get_at(event.x,event.y)
         self.selected_item=(it,ty) if it else None
@@ -612,6 +763,7 @@ class ThermalEditor:
             nid=self.canvas.create_rectangle(event.x-30,event.y-20,event.x+30,event.y+20,fill="#e1f5fe",tags="node")
             tid=self.canvas.create_text(event.x,event.y-4,text=name)
             node=ThermalNode(nid,name); node.text_id=tid; self.nodes[nid]=node
+            self.record()
 
     def on_drag(self, event):
         if self.selected_item and self.selected_item[1]=="node":
@@ -620,7 +772,7 @@ class ThermalEditor:
             cx,cy=self.get_center(nid)
             self.canvas.coords(self.nodes[nid].text_id,cx,cy-4)
             if self.nodes[nid].temp_text_id: self.canvas.coords(self.nodes[nid].temp_text_id,cx,cy+12)
-            self.update_all_lines()
+            self.update_links()
 
     def start_conn(self, event):
         it,ty=self.get_at(event.x,event.y)
@@ -638,7 +790,7 @@ class ThermalEditor:
         if self.connection_start and ty=="node" and it!=self.connection_start:
             lid=self.canvas.create_line(0,0,0,0,width=3,fill="#607d8b",tags="link")
             self.links.append(ThermalLink(lid,self.connection_start,it)); self.clear_results()
-            self.update_all_lines(); self.canvas.tag_lower(lid)
+            self.update_links(); self.canvas.tag_lower(lid); self.record()
         self.connection_start=None
 
     def get_at(self, x, y):
@@ -655,25 +807,22 @@ class ThermalEditor:
     def get_center(self, nid):
         c=self.canvas.coords(nid); return (c[0]+c[2])/2,(c[1]+c[3])/2
 
-    def update_all_lines(self):
+    def serialize(self):
+        """モデル全体を JSON 文字列にする。保存と、元に戻す機能の両方で使う"""
+        data={"materials":{n:vars(m) for n,m in self.materials.items()},"nodes":[],"links":[],"_unit":"mm"}
+        order={nid:i for i,nid in enumerate(self.nodes)}
+        for nid,n in self.nodes.items():
+            d={k:v for k,v in vars(n).items() if k not in ("canvas_id","text_id","temp_text_id")}
+            d["x"],d["y"]=self.get_center(nid); data["nodes"].append(d)
         for l in self.links:
-            x1,y1=self.get_center(l.node_a); x2,y2=self.get_center(l.node_b)
-            self.canvas.coords(l.line_id,x1,y1,x2,y2)
-        self.update_link_labels()
+            d={k:v for k,v in vars(l).items() if k not in ("line_id","label_id","arrow_id","plate_id","node_a","node_b")}
+            d["a_idx"],d["b_idx"]=order[l.node_a],order[l.node_b]; data["links"].append(d)
+        return json.dumps(data,indent=2,ensure_ascii=False)
 
     def save_model(self):
-        data={"materials":{n:vars(m) for n,m in self.materials.items()},"nodes":[],"links":[],"_unit":"mm"}
-        for nid,n in self.nodes.items():
-            c=self.canvas.coords(nid); d=vars(n).copy()
-            d.pop('canvas_id'); d.pop('text_id'); d.pop('temp_text_id')
-            d['x'],d['y']=(c[0]+c[2])/2,(c[1]+c[3])/2; data["nodes"].append(d)
-        for l in self.links:
-            d=vars(l).copy(); d.pop('line_id'); d.pop('label_id'); d.pop('arrow_id'); d.pop('plate_id')
-            d['a_idx']=list(self.nodes.keys()).index(l.node_a)
-            d['b_idx']=list(self.nodes.keys()).index(l.node_b); data["links"].append(d)
         p=filedialog.asksaveasfilename(defaultextension=".json")
         if p:
-            with open(p,'w',encoding='utf-8') as f: json.dump(data,f,indent=2,ensure_ascii=False)
+            with open(p,'w',encoding='utf-8') as f: f.write(self.serialize())
 
     def load_model(self):
         p=filedialog.askopenfilename(filetypes=[("JSON","*.json")])
@@ -687,10 +836,18 @@ class ThermalEditor:
                 nd["name"], nd["x"], nd["y"]
             for ld in data["links"]:
                 if not all(0<=ld[k]<len(data["nodes"]) for k in ("a_idx","b_idx")): raise ValueError("接続先のノードがありません")
+                if ld.get("calc_mode","Direct") not in LINK_MODES: raise ValueError(f"不明なリンクの種類です: {ld['calc_mode']}")
+            for nd in data["nodes"]:
+                if nd.get("power_mode","Constant") not in NodeSettingsWindow.POWER_MODES: raise ValueError(f"不明な発熱パターンです: {nd['power_mode']}")
         except (OSError,ValueError,KeyError,TypeError,AttributeError) as e:
             messagebox.showerror("エラー",f"モデルを読み込めませんでした: {e}"); return
         if data.get("_unit","m")!="mm":
             if not messagebox.askyesno("単位不一致","mm単位として読み込みますか？"): return
+        self.restore(data, materials)
+        self.record()
+
+    def restore(self, data, materials):
+        """serialize() の内容からモデルと画面を作り直す"""
         self.clear_results()
         self.canvas.delete("all"); self.nodes={}; self.links=[]; self.selected_item=None; self.hidden_nodes=set()
         self.materials=materials; self.update_mat_list_ui()
@@ -710,7 +867,7 @@ class ThermalEditor:
             for k,v in ld.items():
                 if k not in ['node_a','node_b','line_id']: setattr(obj,k,v)
             self.links.append(obj)
-        self.update_all_lines(); self.canvas.tag_lower("link")
+        self.update_links(); self.canvas.tag_lower("link")
 
 
 class SettingsWindow(Toplevel):
@@ -739,8 +896,7 @@ class SettingsWindow(Toplevel):
             res={}
             for l,e in self.entries.items():
                 val=e.get()
-                if l in ["名前","材料","モード"]: res[l]=val
-                elif l=="固定温度" and val=="": res[l]=None
+                if l in ["名前","モード"]: res[l]=val
                 else: res[l]=float(val)
             self.result=res; self.destroy()
         except ValueError: messagebox.showerror("Error","数値入力に誤りがあります")
