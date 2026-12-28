@@ -110,3 +110,7 @@ $$R = \frac{1}{hA}, \qquad Q = \varepsilon \sigma A (T_a^4 - T_b^4)$$
 ```
 python -m unittest discover -s tests
 ```
+
+## ライセンス
+
+[MIT License](LICENSE)
