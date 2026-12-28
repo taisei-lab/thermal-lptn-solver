@@ -7,32 +7,12 @@ import matplotlib.cm as mcm
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import json
 
-# --- 単位変換係数 ---
-MM_TO_M   = 1e-3
-MM2_TO_M2 = 1e-6
-MM3_TO_M3 = 1e-9
+from lptn_core import (MM3_TO_M3, Material, calc_resistance_mm, calc_resistance_parts,
+                       solve_transient, step_count)
 
 CMAP_NAME = "coolwarm"   # 青(冷)→赤(熱)
 
 # --- データモデル ---
-class Material:
-    def __init__(self, name, k, rho, cp, mode="Isotropic", kx=None, ky=None, kz=None):
-        self.name = name
-        self.mode = mode
-        self.k   = float(k)
-        self.kx  = float(kx) if kx is not None else float(k)
-        self.ky  = float(ky) if ky is not None else float(k)
-        self.kz  = float(kz) if kz is not None else float(k)
-        self.rho = float(rho)
-        self.cp  = float(cp)
-
-    def get_k(self, axis="Default"):
-        if self.mode == "Isotropic" or axis == "Default": return self.k
-        if axis == "X": return self.kx
-        if axis == "Y": return self.ky
-        if axis == "Z": return self.kz
-        return self.k
-
 class ThermalNode:
     def __init__(self, canvas_id, name="Node"):
         self.canvas_id    = canvas_id
@@ -57,17 +37,6 @@ class ThermalLink:
         self.l1    = 5.0
         self.l2    = 5.0
         self.contact_resistance = 0.0  # [m²K/W]
-
-
-# --- 熱抵抗計算ヘルパー ---
-def calc_resistance_mm(area_mm2, l1_mm, l2_mm, mat1, mat2, axis="Default", contact_resistance=0.0):
-    a  = area_mm2 * MM2_TO_M2
-    l1 = l1_mm    * MM_TO_M
-    l2 = l2_mm    * MM_TO_M
-    r1 = l1 / (mat1.get_k(axis) * a)
-    r2 = l2 / (mat2.get_k(axis) * a)
-    rc = contact_resistance / a if contact_resistance > 0 else 0.0
-    return r1 + rc + r2
 
 
 # --- カラーマップユーティリティ ---
@@ -159,10 +128,7 @@ class LinkSettingsWindow(Toplevel):
                 axis = self.combo_axis.get()
                 m1 = self.materials[self.nodes[self.link.node_a].material_name]
                 m2 = self.materials[self.nodes[self.link.node_b].material_name]
-                a_m2 = a * MM2_TO_M2
-                r1 = (l1*MM_TO_M)/(m1.get_k(axis)*a_m2)
-                r2 = (l2*MM_TO_M)/(m2.get_k(axis)*a_m2)
-                r_c = rc/a_m2 if rc > 0 else 0.0
+                r1, r_c, r2 = calc_resistance_parts(a, l1, l2, m1, m2, axis, rc)
                 self.lbl_res_val.config(text=f"合計抵抗: {r1+r_c+r2:.4f} K/W")
                 if rc > 0:
                     self.lbl_breakdown.config(text=f"R_mat1={r1:.4f}  +  R_contact={r_c:.4f}  +  R_mat2={r2:.4f}")
@@ -338,11 +304,9 @@ class ThermalEditor:
         try:
             total_time = float(self.ent_total_time.get())
             dt         = float(self.ent_dt.get())
-            steps      = int(total_time / dt)
             if not self.nodes:
                 messagebox.showerror("エラー","ノードが1つもありません"); return
-            if total_time <= 0 or dt <= 0:
-                messagebox.showerror("エラー","解析時間とdtは正の値を入力してください"); return
+            steps = step_count(total_time, dt)
             if not [n for n in self.nodes.values() if n.fixed_temp is not None]:
                 messagebox.showerror("エラー","固定温度ノードが1つもありません"); return
 
@@ -352,36 +316,23 @@ class ThermalEditor:
                     m2 = self.materials[self.nodes[l.node_b].material_name]
                     l.resistance = calc_resistance_mm(l.area,l.l1,l.l2,m1,m2,l.use_axis,l.contact_resistance)
 
-            unknowns = [nid for nid,n in self.nodes.items() if n.fixed_temp is None]
-            id_map   = {nid:i for i,nid in enumerate(unknowns)}
-            n_unk    = len(unknowns)
-            T = np.array([float(self.nodes[nid].initial_temp) for nid in unknowns], dtype=float)
-            Cap = np.array([self.materials[self.nodes[nid].material_name].rho
-                            * self.materials[self.nodes[nid].material_name].cp
-                            * self.nodes[nid].volume * MM3_TO_M3 for nid in unknowns], dtype=float)
-            history = {nid:[self.nodes[nid].initial_temp] for nid in self.nodes}
-
-            for _ in range(steps):
-                A = np.zeros((n_unk,n_unk)); b = np.zeros(n_unk)
-                for i, nid in enumerate(unknowns):
-                    A[i][i] += Cap[i]/dt; b[i] += (Cap[i]/dt)*T[i]
-                    b[i] += self.nodes[nid].power
-                    for l in self.links:
-                        other = l.node_b if l.node_a==nid else (l.node_a if l.node_b==nid else None)
-                        if other is None: continue
-                        g = 1.0/l.resistance
-                        A[i][i] += g
-                        if other in id_map: A[i][id_map[other]] -= g
-                        else: b[i] += self.nodes[other].fixed_temp * g
-                T = np.linalg.solve(A, b)
-                for nid in self.nodes:
-                    history[nid].append(T[id_map[nid]] if nid in id_map else self.nodes[nid].fixed_temp)
+            nids  = list(self.nodes)
+            index = {nid:i for i,nid in enumerate(nids)}
+            nodes = [self.nodes[nid] for nid in nids]
+            mats  = [self.materials[n.material_name] for n in nodes]
+            temps = solve_transient(
+                capacity=[m.rho * m.cp * n.volume * MM3_TO_M3 for n,m in zip(nodes,mats)],
+                initial=[n.initial_temp for n in nodes],
+                power=[n.power for n in nodes],
+                fixed=[n.fixed_temp for n in nodes],
+                links=[(index[l.node_a], index[l.node_b], l.resistance) for l in self.links],
+                dt=dt, steps=steps)
+            history = {nid:temps[:,i] for i,nid in enumerate(nids)}
 
             self.last_history = history; self.last_dt = dt
 
             # グローバルスケール（全時刻・全ノード）
-            all_temps = [t for h in history.values() for t in h]
-            self.cmap_t_min = min(all_temps); self.cmap_t_max = max(all_temps)
+            self.cmap_t_min = float(temps.min()); self.cmap_t_max = float(temps.max())
 
             # グラフ
             self.ax.clear()
