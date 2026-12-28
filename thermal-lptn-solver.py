@@ -4,14 +4,22 @@ import numpy as np
 import matplotlib
 import matplotlib.colors as mcolors
 import matplotlib.cm as mcm
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+from matplotlib.font_manager import fontManager
 import json
+import math
 
 from lptn_core import (MM3_TO_M3, Material, calc_resistance_mm, calc_resistance_parts,
-                       solve_transient, step_count)
+                       floating_nodes, solve_steady, solve_transient, step_count)
 
 CMAP_NAME = "coolwarm"   # 青(冷)→赤(熱)
+
+# グラフで日本語のノード名が文字化けしないよう、使えるフォントを優先順に指定する
+_installed = {f.name for f in fontManager.ttflist}
+matplotlib.rcParams["font.family"] = ["DejaVu Sans"] + [
+    f for f in ("Yu Gothic", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP") if f in _installed
+]
 
 # --- データモデル ---
 class ThermalNode:
@@ -29,6 +37,9 @@ class ThermalNode:
 class ThermalLink:
     def __init__(self, line_id, node_a, node_b):
         self.line_id   = line_id
+        self.label_id  = None   # 熱抵抗・熱流量の表示用テキストID
+        self.arrow_id  = None   # 熱流の向きを示す矢印ID
+        self.plate_id  = None   # ラベルを読みやすくする白い下地のID
         self.node_a    = node_a
         self.node_b    = node_b
         self.resistance = 1.0
@@ -173,7 +184,8 @@ class ThermalEditor:
         }
         self.nodes = {}; self.links = []
         self.selected_item = None; self.connection_start = None; self.temp_line = None
-        self.last_history = None; self.last_dt = None
+        self.last_history = None; self.last_dt = None   # 定常解析の結果では last_dt は None
+        self.hidden_nodes = set(); self.time_cursor = None
         self.cmap_t_min = None; self.cmap_t_max = None
         self.setup_ui()
 
@@ -187,10 +199,14 @@ class ThermalEditor:
         tk.Button(toolbar, text="保存",    command=self.save_model).pack(side=tk.LEFT, padx=10)
         tk.Button(toolbar, text="読込",    command=self.load_model).pack(side=tk.LEFT, padx=5)
         tk.Button(toolbar, text="解析実行", command=self.solve, bg="#1976D2", fg="white").pack(side=tk.LEFT, padx=10)
+        tk.Button(toolbar, text="定常解析", command=self.solve_steady_state, bg="#00796B", fg="white").pack(side=tk.LEFT, padx=5)
         tk.Button(toolbar, text="CSV出力", command=self.export_csv, bg="#388E3C", fg="white").pack(side=tk.LEFT, padx=5)
         self.colormap_visible = tk.BooleanVar(value=True)
         tk.Checkbutton(toolbar, text="カラーマップ表示", variable=self.colormap_visible,
                        bg="#eceff1", command=self.toggle_colormap).pack(side=tk.LEFT, padx=10)
+        self.link_labels_visible = tk.BooleanVar(value=True)
+        tk.Checkbutton(toolbar, text="熱抵抗・熱流量表示", variable=self.link_labels_visible,
+                       bg="#eceff1", command=self.update_link_labels).pack(side=tk.LEFT, padx=5)
 
         self.main_pane = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED, sashwidth=4)
         self.main_pane.pack(fill=tk.BOTH, expand=True)
@@ -223,15 +239,21 @@ class ThermalEditor:
         self.right_panel = tk.Frame(self.main_pane)
 
         self.graph_panel = tk.LabelFrame(self.right_panel, text="解析結果")
-        self.graph_panel.pack(fill=tk.BOTH, expand=True)
         # pyplot は隠しウィンドウを作り、閉じてもプロセスが残るため Figure を直接使う
         self.fig = Figure(figsize=(4, 3.5), dpi=100); self.ax = self.fig.add_subplot()
         self.graph_canvas = FigureCanvasTkAgg(self.fig, master=self.graph_panel)
+        graph_tools = tk.Frame(self.graph_panel); graph_tools.pack(side=tk.BOTTOM, fill=tk.X)
+        self.node_menu_button = tk.Menubutton(graph_tools, text="表示ノード ▾", relief=tk.RAISED)
+        self.node_menu = tk.Menu(self.node_menu_button, tearoff=0, postcommand=self.build_node_menu)
+        self.node_menu_button.config(menu=self.node_menu)
+        self.node_menu_button.pack(side=tk.RIGHT, padx=5)
+        self.graph_toolbar = NavigationToolbar2Tk(self.graph_canvas, graph_tools, pack_toolbar=False)
+        self.graph_toolbar.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.graph_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
         # カラーバー
         self.cbar_panel = tk.LabelFrame(self.right_panel, text="温度スケール [°C]")
-        self.cbar_panel.pack(fill=tk.X, padx=5, pady=(0,3))
+        self.cbar_panel.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=(0,3))
         self.cbar_fig = Figure(figsize=(4, 0.45), dpi=100); self.cbar_ax = self.cbar_fig.add_subplot()
         self.cbar_fig.subplots_adjust(left=0.05, right=0.95, top=0.85, bottom=0.4)
         self.cbar_canvas = FigureCanvasTkAgg(self.cbar_fig, master=self.cbar_panel)
@@ -239,13 +261,15 @@ class ThermalEditor:
 
         # 時刻スライダー
         self.slider_frame = tk.LabelFrame(self.right_panel, text="時刻スライダー")
-        self.slider_frame.pack(fill=tk.X, padx=5, pady=(0,5))
+        self.slider_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=(0,5), before=self.cbar_panel)
         self.time_slider = tk.Scale(self.slider_frame, orient=tk.HORIZONTAL,
                                     from_=0, to=1, resolution=1, command=self.on_slider_change)
         self.time_slider.pack(fill=tk.X, padx=5)
         self.lbl_time = tk.Label(self.slider_frame, text="時刻: --- s", font=("Arial",9))
         self.lbl_time.pack()
 
+        # 高さの決まった部品を先に配置し、残りをグラフに使う (スライダーが画面外に出るのを防ぐ)
+        self.graph_panel.pack(fill=tk.BOTH, expand=True)
         self.main_pane.add(self.right_panel, width=450)
 
     # ── カラーマップ ──────────────────────────────────────────
@@ -282,8 +306,8 @@ class ThermalEditor:
         """モデルが変わったら、古い解析結果を破棄して表示を初期状態に戻す"""
         if self.last_history is None: return
         self.last_history = None; self.last_dt = None
-        self.clear_colormap()
-        self.ax.clear(); self.graph_canvas.draw()
+        self.clear_colormap(); self.update_link_labels()
+        self.draw_graph()
         self.cbar_ax.clear(); self.cbar_canvas.draw()
         self.time_slider.set(0); self.time_slider.config(to=1)
         self.lbl_time.config(text="時刻: --- s")
@@ -306,66 +330,164 @@ class ThermalEditor:
 
     def on_slider_change(self, val):
         if not self.last_history: return
-        step = int(float(val))
-        self.lbl_time.config(text=f"時刻: {step * self.last_dt:.1f} s")
+        self.show_step(int(float(val)))
+
+    def show_step(self, step):
+        """指定ステップの時刻・ノード温度・熱流量を表示する"""
+        if self.last_dt is None:
+            self.lbl_time.config(text="定常状態")
+        else:
+            self.lbl_time.config(text=f"時刻: {step * self.last_dt:.1f} s")
+            if self.time_cursor is not None:
+                self.time_cursor.set_xdata([step * self.last_dt] * 2); self.graph_canvas.draw_idle()
         if self.colormap_visible.get():
             self.apply_colormap(step)
+        self.update_link_labels(step)
+
+    # ── グラフ ───────────────────────────────────────────────
+
+    def draw_graph(self):
+        self.ax.clear(); self.time_cursor = None
+        if self.last_history:
+            # 色は非表示の有無によらずノードごとに固定する
+            shown = [(nid, f"C{i % 10}") for i,nid in enumerate(self.last_history) if nid not in self.hidden_nodes]
+            if self.last_dt is None:
+                temps = [self.last_history[nid][0] for nid,_ in shown]
+                bars = self.ax.barh(range(len(shown)), temps, color=[c for _,c in shown])
+                self.ax.bar_label(bars, fmt="%.1f", padding=3, fontsize=8)
+                self.ax.set_yticks(range(len(shown)), [self.nodes[nid].name for nid,_ in shown])
+                self.ax.invert_yaxis(); self.ax.margins(x=0.15)
+                self.ax.set_title("Steady-State Analysis"); self.ax.set_xlabel("Temperature [°C]")
+                self.ax.grid(True, axis="x"); self.ax.set_axisbelow(True)
+            else:
+                for nid,color in shown:
+                    h = self.last_history[nid]
+                    self.ax.plot(np.arange(len(h))*self.last_dt, h, color=color, label=self.nodes[nid].name)
+                self.time_cursor = self.ax.axvline(self.time_slider.get()*self.last_dt, color="#444444", lw=1, ls="--")
+                self.ax.set_title("Thermal Transient Analysis (Implicit)")
+                self.ax.set_xlabel("Time [s]"); self.ax.set_ylabel("Temperature [°C]")
+                if shown: self.ax.legend(fontsize=7)
+                self.ax.grid(True)
+            self.fig.tight_layout()
+        self.graph_toolbar.update()   # 拡大履歴を新しいグラフに合わせてリセット
+        self.graph_canvas.draw()
+
+    def build_node_menu(self):
+        self.node_menu.delete(0, tk.END)
+        self.node_menu.add_command(label="すべて表示", command=lambda: self.set_hidden_nodes(set()))
+        self.node_menu.add_command(label="すべて非表示", command=lambda: self.set_hidden_nodes(set(self.nodes)))
+        self.node_menu.add_separator()
+        self.node_menu_vars = []   # 参照を残さないとチェック状態が消える
+        for nid,node in self.nodes.items():
+            var = tk.BooleanVar(value=nid not in self.hidden_nodes); self.node_menu_vars.append(var)
+            self.node_menu.add_checkbutton(label=node.name, variable=var,
+                                           command=lambda nid=nid: self.set_hidden_nodes(self.hidden_nodes ^ {nid}))
+
+    def set_hidden_nodes(self, hidden):
+        self.hidden_nodes = hidden
+        self.draw_graph()
+
+    # ── リンクの熱抵抗・熱流量表示 ───────────────────────────
+
+    def link_resistance(self, l):
+        if l.calc_mode == "Shape":
+            m1 = self.materials[self.nodes[l.node_a].material_name]
+            m2 = self.materials[self.nodes[l.node_b].material_name]
+            l.resistance = calc_resistance_mm(l.area,l.l1,l.l2,m1,m2,l.use_axis,l.contact_resistance)
+        return l.resistance
+
+    def delete_link_items(self, l):
+        for item in (l.line_id, l.label_id, l.arrow_id, l.plate_id):
+            if item is not None: self.canvas.delete(item)
+
+    def update_link_labels(self, step=None):
+        """各リンクに熱抵抗と、解析後は熱流量 [W] とその向きを表示する"""
+        if step is None: step = self.time_slider.get()
+        for l in self.links:
+            if l.label_id is None:
+                l.label_id = self.canvas.create_text(0,0,font=("Arial",8),fill="#37474f",justify=tk.CENTER,tags="link_label")
+                l.arrow_id = self.canvas.create_line(0,0,0,0,width=3,fill="#d84315",arrow=tk.LAST,
+                                                     arrowshape=(12,14,6),tags="link_label")
+                l.plate_id = self.canvas.create_rectangle(0,0,0,0,fill="white",outline="",tags="link_label")
+            visible = self.link_labels_visible.get()
+            for item in (l.label_id, l.plate_id):
+                self.canvas.itemconfig(item, state=tk.NORMAL if visible else tk.HIDDEN)
+            self.canvas.itemconfig(l.arrow_id, state=tk.HIDDEN)
+            if not visible: continue
+            x1,y1 = self.get_center(l.node_a); x2,y2 = self.get_center(l.node_b)
+            mx,my = (x1+x2)/2,(y1+y2)/2; length = math.hypot(x2-x1,y2-y1) or 1.0
+            ux,uy = (x2-x1)/length,(y2-y1)/length
+            try:
+                r = self.link_resistance(l); text = f"{r:.3g} K/W"
+                if self.last_history:
+                    q = (self.last_history[l.node_a][step] - self.last_history[l.node_b][step]) / r
+                    text += f"\n{abs(q):.3g} W"
+                    if abs(q) > 1e-6:
+                        d = 8 if q > 0 else -8   # 高温側から低温側へ
+                        self.canvas.coords(l.arrow_id, mx-ux*d, my-uy*d, mx+ux*d, my+uy*d)
+                        self.canvas.itemconfig(l.arrow_id, state=tk.NORMAL)
+            except (ValueError, ZeroDivisionError):
+                text = "抵抗エラー"
+            self.canvas.itemconfig(l.label_id, text=text)
+            # 線に重ならないよう、文字の大きさに応じて線の上側へずらす
+            x0,y0,x3,y3 = self.canvas.bbox(l.label_id)
+            nx,ny = (uy,-ux) if ux >= 0 else (-uy,ux)
+            offset = abs(nx)*(x3-x0)/2 + abs(ny)*(y3-y0)/2 + 7
+            self.canvas.coords(l.label_id, mx+nx*offset, my+ny*offset)
+            self.canvas.coords(l.plate_id, *self.canvas.bbox(l.label_id))
+        # 隣のリンクの下地で隠れないよう、下地 → 矢印 → 文字の順に重ねる
+        for key in ("plate_id","arrow_id","label_id"):
+            for l in self.links: self.canvas.tag_raise(getattr(l,key))
 
     # ── 解析 ─────────────────────────────────────────────────
 
+    def model_arrays(self):
+        """計算コアに渡す形にモデルを変換する。解析できないモデルなら ValueError"""
+        if not self.nodes:
+            raise ValueError("ノードが1つもありません")
+        nodes = list(self.nodes.values())
+        if all(n.fixed_temp is None for n in nodes):
+            raise ValueError("固定温度ノードが1つもありません")
+        index = {nid:i for i,nid in enumerate(self.nodes)}
+        links = [(index[l.node_a], index[l.node_b], self.link_resistance(l)) for l in self.links]
+        return nodes, [n.power for n in nodes], [n.fixed_temp for n in nodes], links
+
     def solve(self):
         try:
-            total_time = float(self.ent_total_time.get())
-            dt         = float(self.ent_dt.get())
-            if not self.nodes:
-                messagebox.showerror("エラー","ノードが1つもありません"); return
-            steps = step_count(total_time, dt)
-            if not [n for n in self.nodes.values() if n.fixed_temp is not None]:
-                messagebox.showerror("エラー","固定温度ノードが1つもありません"); return
-
-            for l in self.links:
-                if l.calc_mode == "Shape":
-                    m1 = self.materials[self.nodes[l.node_a].material_name]
-                    m2 = self.materials[self.nodes[l.node_b].material_name]
-                    l.resistance = calc_resistance_mm(l.area,l.l1,l.l2,m1,m2,l.use_axis,l.contact_resistance)
-
-            nids  = list(self.nodes)
-            index = {nid:i for i,nid in enumerate(nids)}
-            nodes = [self.nodes[nid] for nid in nids]
+            dt    = float(self.ent_dt.get())
+            steps = step_count(float(self.ent_total_time.get()), dt)
+            nodes, power, fixed, links = self.model_arrays()
             mats  = [self.materials[n.material_name] for n in nodes]
             temps = solve_transient(
                 capacity=[m.rho * m.cp * n.volume * MM3_TO_M3 for n,m in zip(nodes,mats)],
                 initial=[n.initial_temp for n in nodes],
-                power=[n.power for n in nodes],
-                fixed=[n.fixed_temp for n in nodes],
-                links=[(index[l.node_a], index[l.node_b], l.resistance) for l in self.links],
-                dt=dt, steps=steps)
-            history = {nid:temps[:,i] for i,nid in enumerate(nids)}
-
-            self.last_history = history; self.last_dt = dt
-
-            # グローバルスケール（全時刻・全ノード）
-            self.cmap_t_min = float(temps.min()); self.cmap_t_max = float(temps.max())
-
-            # グラフ
-            self.ax.clear()
-            for nid, h_data in history.items():
-                self.ax.plot(np.arange(len(h_data))*dt, h_data, label=self.nodes[nid].name)
-            self.ax.set_title("Thermal Transient Analysis (Implicit)")
-            self.ax.set_xlabel("Time [s]"); self.ax.set_ylabel("Temperature [°C]")
-            self.ax.legend(fontsize=7); self.ax.grid(True)
-            self.graph_canvas.draw()
-
-            # カラーバー・スライダー・カラーマップ
-            self.draw_colorbar()
-            self.time_slider.config(from_=0, to=steps, resolution=1)
-            self.time_slider.set(steps)
-            self.lbl_time.config(text=f"時刻: {steps*dt:.1f} s")
-            if self.colormap_visible.get():
-                self.apply_colormap(steps)
-
+                power=power, fixed=fixed, links=links, dt=dt, steps=steps)
+            self.show_results(temps, dt)
         except Exception as e:
-            messagebox.showerror("Error", str(e))
+            messagebox.showerror("エラー", str(e))
+
+    def solve_steady_state(self):
+        try:
+            nodes, power, fixed, links = self.model_arrays()
+            floating = floating_nodes(fixed, links)
+            if floating:
+                raise ValueError("次のノードは固定温度ノードにつながっていないため、定常温度が定まりません:\n"
+                                 + ", ".join(nodes[i].name for i in floating))
+            self.show_results(solve_steady(power, fixed, links)[np.newaxis, :], None)
+        except Exception as e:
+            messagebox.showerror("エラー", str(e))
+
+    def show_results(self, temps, dt):
+        """temps は (ステップ数+1, ノード数) の配列。定常解析では1行で dt は None"""
+        self.last_history = {nid:temps[:,i] for i,nid in enumerate(self.nodes)}; self.last_dt = dt
+        # グローバルスケール（全時刻・全ノード）
+        self.cmap_t_min = float(temps.min()); self.cmap_t_max = float(temps.max())
+        last = len(temps) - 1
+        self.time_slider.config(from_=0, to=last, resolution=1)
+        self.time_slider.set(last)
+        self.draw_colorbar()
+        self.draw_graph()
+        self.show_step(last)
 
     # ── ユーティリティ ───────────────────────────────────────
 
@@ -378,9 +500,13 @@ class ThermalEditor:
         nids = list(self.last_history.keys())
         with open(p,'w',newline='',encoding='utf-8-sig') as f:
             writer = csv.writer(f)
-            writer.writerow(["Time [s]"]+[self.nodes[nid].name for nid in nids])
-            for step in range(len(self.last_history[nids[0]])):
-                writer.writerow([f"{step*self.last_dt:.3f}"]+[f"{self.last_history[nid][step]:.4f}" for nid in nids])
+            if self.last_dt is None:
+                writer.writerow(["Node","Temperature [°C]"])
+                writer.writerows([self.nodes[nid].name, f"{self.last_history[nid][0]:.4f}"] for nid in nids)
+            else:
+                writer.writerow(["Time [s]"]+[self.nodes[nid].name for nid in nids])
+                for step in range(len(self.last_history[nids[0]])):
+                    writer.writerow([f"{step*self.last_dt:.3f}"]+[f"{self.last_history[nid][step]:.4f}" for nid in nids])
         messagebox.showinfo("完了",f"CSVを出力しました:\n{p}")
 
     def update_mat_list_ui(self):
@@ -418,6 +544,7 @@ class ThermalEditor:
                 del self.materials[mat_name]
             self.materials[name]=Material(name,d.result["k [W/mK]"],d.result["rho [kg/m3]"],d.result["cp [J/kgK]"],
                                           mode=d.result["モード"],kx=d.result["kx"],ky=d.result["ky"],kz=d.result["kz"])
+            self.update_link_labels()
             self.update_mat_list_ui()
 
     def delete_material_action(self):
@@ -445,11 +572,12 @@ class ThermalEditor:
                 n.material_name=d.result["材料"]
                 self.canvas.itemconfig(item, fill="#ffecb3" if n.fixed_temp is not None else "#e1f5fe")
                 self.canvas.itemconfig(n.text_id, text=n.name)
+                self.update_link_labels()
         elif itype=="link":
             for l in self.links:
                 if l.line_id==item:
                     d=LinkSettingsWindow(self.root,l,self.materials,self.nodes); self.root.wait_window(d)
-                    if d.result: self.clear_results()
+                    if d.result: self.clear_results(); self.update_link_labels()
 
     def delete_item(self, event=None):
         # 入力欄での文字削除をノード削除と取り違えない
@@ -459,13 +587,15 @@ class ThermalEditor:
         self.clear_results()
         if ty=="node":
             for l in self.links:
-                if l.node_a==it or l.node_b==it: self.canvas.delete(l.line_id)
+                if l.node_a==it or l.node_b==it: self.delete_link_items(l)
             self.links=[l for l in self.links if l.node_a!=it and l.node_b!=it]
             node=self.nodes[it]
             if node.temp_text_id: self.canvas.delete(node.temp_text_id)
             self.canvas.delete(node.text_id); self.canvas.delete(it); del self.nodes[it]
         elif ty=="link":
-            self.canvas.delete(it); self.links=[l for l in self.links if l.line_id!=it]
+            for l in self.links:
+                if l.line_id==it: self.delete_link_items(l)
+            self.links=[l for l in self.links if l.line_id!=it]
         self.selected_item=None
 
     def on_click(self, event):
@@ -516,6 +646,10 @@ class ThermalEditor:
             if "node" in self.canvas.gettags(n): return n,"node"
         for l in self.canvas.find_overlapping(x-5,y-5,x+5,y+5):
             if "link" in self.canvas.gettags(l): return l,"link"
+        # 熱抵抗などの表示をクリックしたときも、そのリンクを選ぶ
+        for item in self.canvas.find_overlapping(x-2,y-2,x+2,y+2):
+            for l in self.links:
+                if item in (l.label_id,l.arrow_id,l.plate_id): return l.line_id,"link"
         return None,None
 
     def get_center(self, nid):
@@ -525,6 +659,7 @@ class ThermalEditor:
         for l in self.links:
             x1,y1=self.get_center(l.node_a); x2,y2=self.get_center(l.node_b)
             self.canvas.coords(l.line_id,x1,y1,x2,y2)
+        self.update_link_labels()
 
     def save_model(self):
         data={"materials":{n:vars(m) for n,m in self.materials.items()},"nodes":[],"links":[],"_unit":"mm"}
@@ -533,7 +668,7 @@ class ThermalEditor:
             d.pop('canvas_id'); d.pop('text_id'); d.pop('temp_text_id')
             d['x'],d['y']=(c[0]+c[2])/2,(c[1]+c[3])/2; data["nodes"].append(d)
         for l in self.links:
-            d=vars(l).copy(); d.pop('line_id')
+            d=vars(l).copy(); d.pop('line_id'); d.pop('label_id'); d.pop('arrow_id'); d.pop('plate_id')
             d['a_idx']=list(self.nodes.keys()).index(l.node_a)
             d['b_idx']=list(self.nodes.keys()).index(l.node_b); data["links"].append(d)
         p=filedialog.asksaveasfilename(defaultextension=".json")
@@ -557,7 +692,7 @@ class ThermalEditor:
         if data.get("_unit","m")!="mm":
             if not messagebox.askyesno("単位不一致","mm単位として読み込みますか？"): return
         self.clear_results()
-        self.canvas.delete("all"); self.nodes={}; self.links=[]; self.selected_item=None
+        self.canvas.delete("all"); self.nodes={}; self.links=[]; self.selected_item=None; self.hidden_nodes=set()
         self.materials=materials; self.update_mat_list_ui()
         new_ids=[]
         for nd in data["nodes"]:
