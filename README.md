@@ -5,6 +5,8 @@ GUI-based Lumped Parameter Thermal Network (LPTN) solver in Python
 熱回路網法（集中定数モデル）による非定常・定常の熱解析を、マウス操作で行えるデスクトップアプリです。
 部品をノード、熱の通り道をリンク（熱抵抗）として描き、各ノードの温度の時間変化や、最終的に落ち着く温度を計算します。
 
+![ON/OFF する発熱体を対流と放射で冷やす非定常解析の画面。左に熱回路と熱流量、右に温度の時間変化のグラフ](docs/transient.png)
+
 ## 主な機能
 
 - キャンバス上でのノード・リンクの作成と編集
@@ -51,6 +53,10 @@ python thermal-lptn-solver.py
 すぐに試すには、「読込」から [examples/heatsink.json](examples/heatsink.json) を開いて解析を実行してください。
 20 W の発熱体をヒートシンクで冷やす例です。
 [examples/convection_radiation.json](examples/convection_radiation.json) は、600 秒周期で ON/OFF する発熱体を対流と放射で冷やす例です。
+
+このモデルで「定常解析」を押すと、最終的な温度と、各リンクを流れる熱流量が表示されます。
+
+![定常解析の画面。各ノードの最終的な温度を棒グラフで表示](docs/steady.png)
 
 ### リンクの種類
 
