@@ -1,0 +1,81 @@
+{
+  "materials": {
+    "Aluminum": {
+      "name": "Aluminum",
+      "mode": "Isotropic",
+      "k": 237.0,
+      "kx": 237.0,
+      "ky": 237.0,
+      "kz": 237.0,
+      "rho": 2700.0,
+      "cp": 900.0
+    },
+    "Copper": {
+      "name": "Copper",
+      "mode": "Isotropic",
+      "k": 401.0,
+      "kx": 401.0,
+      "ky": 401.0,
+      "kz": 401.0,
+      "rho": 8960.0,
+      "cp": 385.0
+    }
+  },
+  "nodes": [
+    {
+      "name": "Heater",
+      "power": 20.0,
+      "fixed_temp": null,
+      "material_name": "Copper",
+      "volume": 1200.0,
+      "initial_temp": 25.0,
+      "x": 100.0,
+      "y": 150.0
+    },
+    {
+      "name": "Heatsink",
+      "power": 0.0,
+      "fixed_temp": null,
+      "material_name": "Aluminum",
+      "volume": 50000.0,
+      "initial_temp": 25.0,
+      "x": 220.0,
+      "y": 150.0
+    },
+    {
+      "name": "Ambient",
+      "power": 0.0,
+      "fixed_temp": 25.0,
+      "material_name": "Aluminum",
+      "volume": 1000.0,
+      "initial_temp": 25.0,
+      "x": 340.0,
+      "y": 150.0
+    }
+  ],
+  "links": [
+    {
+      "resistance": 0.18709423698138622,
+      "calc_mode": "Shape",
+      "use_axis": "Default",
+      "area": 400.0,
+      "l1": 1.5,
+      "l2": 5.0,
+      "contact_resistance": 5e-05,
+      "a_idx": 0,
+      "b_idx": 1
+    },
+    {
+      "resistance": 2.0,
+      "calc_mode": "Direct",
+      "use_axis": "Default",
+      "area": 100.0,
+      "l1": 5.0,
+      "l2": 5.0,
+      "contact_resistance": 0.0,
+      "a_idx": 1,
+      "b_idx": 2
+    }
+  ],
+  "_unit": "mm"
+}
